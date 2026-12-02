@@ -1,0 +1,633 @@
+# 词汇学习工具 · 完整实现规格
+
+---
+
+## 0. 任务
+
+实现一个**纯前端、单页、无第三方依赖**的英语词汇学习工具。
+
+- 一个 `index.html`，CSS 与 JS 全部内嵌
+- 不依赖任何 CDN、框架、构建工具
+- 可直接部署到 GitHub Pages
+- 无后端，所有用户状态保存在 `localStorage`
+- 主数据从服务器静态文件加载
+
+---
+
+## 1. 文件与目录约束
+
+所有文件**位于同一目录（根目录平铺）**：
+
+```
+dictionary.csv                  主词库（只读，约 2 万词）
+index.html                      本工具
+NGSL.txt                        词表：一行一词，有顺序
+NGSL[Unknown].txt               该词表的初始生词
+NGSL-GR.txt
+NGSL-GR[Unknown].txt
+NGSL-GR_minus_NGSL.txt
+NGSL-GR_minus_NGSL[Unknown].txt
+Oxford3000.txt
+Oxford3000[Unknown].txt
+NGSL&Means.html                 外部资源（新标签页打开）
+NGSL1.1网页.html
+Oxford3000_CEFR_level[US].pdf
+雅思核心词汇4000词[分类].pdf
+高考3500词频表.pdf
+100个句子3500个高考单词.pdf
+```
+
+**文件命名约定**：
+
+- 词表文件：`{KEY}.txt`
+- 初始生词文件：`{KEY}[Unknown].txt`
+- 文件名里的方括号 `[ ]`、中文、`&` 都**不需要** encodeURI，`fetch()` 直接可用
+
+**代码中不需要硬编码具体文件名**，全部由 `WORDLISTS` 配置数组 + 路径推导函数生成。
+
+---
+
+## 2. 代码内必须存在的配置常量
+
+写在脚本顶部，便于后期修改：
+
+```js
+const DATA_FILE = './dictionary.csv';
+
+const WORDLISTS = [
+  { key: 'NGSL',               label: 'NGSL' },
+  { key: 'NGSL-GR',            label: 'NGSL-GR' },
+  { key: 'NGSL-GR_minus_NGSL', label: 'NGSL - GR' },
+  { key: 'Oxford3000',         label: 'Oxford 3000' }
+];
+
+const DEFAULT_WORDLIST_KEY = 'NGSL-GR_minus_NGSL';
+
+const EXTERNAL_LINKS = [
+  { url: './NGSL&Means.html',                    label: 'NGSL 释义' },
+  { url: './NGSL1.1网页.html',                    label: 'NGSL 1.1' },
+  { url: './Oxford3000_CEFR_level[US].pdf',       label: 'Oxford 3000 CEFR' },
+  { url: './雅思核心词汇4000词[分类].pdf',          label: '雅思核心 4000 词' },
+  { url: './高考3500词频表.pdf',                   label: '高考 3500 词' },
+  { url: './100个句子3500个高考单词.pdf',           label: '100 句 / 3500 高考单词' }
+];
+
+const PAGE_SIZE = 20;
+
+// 路径推导
+const getWordlistPath = (key) => `./${key}.txt`;
+const getUnknownPath  = (key) => `./${key}[Unknown].txt`;
+```
+
+**加新词表 = 在 `WORDLISTS` 里加一行 + 服务器放两个同名文件**，不改其他代码。
+
+---
+
+## 3. 数据格式
+
+### 3.1 `dictionary.csv`（主库，只读）
+
+- 标准 CSV，**英文逗号分隔**，支持双引号字段、`""` 转义、字段内换行、UTF-8 BOM
+- **必须实现完整的 CSV 解析器**，严禁使用 `split(',')`
+- 列头（大小写不敏感，可有多种别名）：
+
+| 标准字段 | 可识别列头 |
+|---|---|
+| `rank` | `rank` / `wordID` / `wordId` / `id` |
+| `word` | `word` / `wordContent` / `Word Content` |
+| `forms` | `forms` / `wordExchanges` / `Word forms` |
+| `pron` | `pron` / `phonetic_US` / `Pronunciation` |
+| `def_zh` | `def_zh` / `translation` / `Definition_ZH` |
+| `def_en` | `def_en` / `definition` / `Definition_EN` |
+| `tags` | `tags` / `wordTags` / `level` / `Level` |
+
+- 值清洗规则：
+  - `nullTag` / `NULL` / `null` / 空串 → `''`
+  - 字面 `\r\n` / `\n` / `\r` 转义 → 真实换行符
+  - `.trim()` 前后空白
+- `rank` 转 `Number`，非法则跳过该行
+- `word` 为空则跳过该行
+
+### 3.2 `{KEY}.txt`（词表）
+
+- 纯文本，一行一词
+- `\r\n` / `\n` 都接受
+- 忽略空行
+- 顺序 = 显示顺序（后续不重新排序）
+
+### 3.3 `{KEY}[Unknown].txt`（初始生词）
+
+- 格式与词表相同：一行一词
+- 仅在该词表**首次使用且 localStorage 无 Mark** 时读取
+
+---
+
+## 4. 核心概念
+
+必须严格区分以下四个概念：
+
+| 概念 | 说明 |
+|---|---|
+| `allData` | `dictionary.csv` 的全部词条（约 2 万），只读，永不改变 |
+| `currentList` | 当前词表匹配出的词条数组，**顺序 = txt 文件顺序** |
+| `markedRanks` | 当前词表的 Mark（`Set<number>`，只存当前词表范围内的 rank） |
+| `displayData` | 当前渲染结果（视图/搜索/随机叠加后的最终数组） |
+
+**Mark 的边界（必须遵守）**：
+- Mark 只存**当前词表范围内的** rank
+- 换词表 = 换一套独立 Mark
+- 导入生词时超范围的词**丢弃**（仅 console.warn）
+- 导入词表后，Mark 里超出新词表范围的词**剪掉**（仅 console.log）
+
+---
+
+## 5. 状态变量
+
+```js
+let allData = [];               // dictionary 全部词条
+let currentWordlistKey = '';    // 当前词表 key
+let currentList = [];           // 当前词表（按 txt 顺序）
+let markedRanks = new Set();    // 当前词表的 Mark
+let displayData = [];           // 当前渲染结果
+let currentPage = 1;
+let searchQuery = '';           // 小写
+let viewMode = 'current';       // 'current' | 'marked'
+let randomMode = null;          // null | 'all' | 'marked'
+let selectionMode = false;
+let shuffledCache = null;       // 随机模式稳定快照
+let paginationEnabled = true;
+let rankMap = new Map();        // rank -> entry
+let wordIndexMap = new Map();   // word.toLowerCase() -> entry
+let loadError = false;
+```
+
+---
+
+## 6. localStorage
+
+| key | 值 |
+|---|---|
+| `ngsl_theme` | `'light'` / `'dark'` |
+| `ngsl_pagination_mode` | `'paginate'` / `'unpaginate'` |
+| `current_wordlist_key` | 当前词表 key（刷新后保留） |
+| `mark_v1_{KEY}` | 当前词表 Mark（rank 数字数组，升序） |
+| `wordlist_cache_v1_{KEY}` | 当前词表的 word 数组（缓存，见 §9） |
+
+**所有 localStorage 读写必须 try/catch**，损坏时自动回默认值并 `console.warn`。
+
+---
+
+## 7. 初始化流程
+
+```
+1. loadTheme()
+2. loadPaginationPref()
+3. loadCurrentWordlistKey()   // 若无效回 DEFAULT_WORDLIST_KEY
+4. await loadMainData()       // 失败 → loadError = true → 渲染错误页
+5. buildWordIndex() + buildRankMap()
+6. validateData()             // 查重 + 日志
+7. await loadAndRender()
+8. bindEvents()
+```
+
+`loadAndRender()`：
+```
+currentList = await loadWordlistFor(currentWordlistKey)
+await loadMarkFor(currentWordlistKey)
+render()
+```
+
+---
+
+## 8. 词表加载（缓存机制）
+
+```
+loadWordlistFor(key):
+  cached = localStorage.getItem('wordlist_cache_v1_' + key)
+  if cached 有值:
+     用 cached 里的 word 数组去 dictionary 匹配（保持顺序）
+     匹配不上的 console.warn
+     返回匹配结果
+  else:
+     fetch(getWordlistPath(key))
+     按行拆分 → 逐词匹配 dictionary
+     匹配不上的 console.warn
+     匹配成功的 word 数组写回 cache
+     返回匹配结果
+  失败（fetch 404 等）:
+     console.error + showToast("词表 xxx 加载失败")
+     返回空数组（不崩溃）
+```
+
+**"缓存"的含义**：用户切换过的词表，下次切回时不再重新 fetch，直接用 localStorage 的 word 列表。
+
+**导入词表时**：替换 `currentList` + 覆盖 cache。
+
+---
+
+## 9. Mark 加载
+
+```
+loadMarkFor(key):
+  inCurrent = Set(currentList.map(e => e.rank))
+
+  从 localStorage 'mark_v1_' + key 读:
+    有值 → 过滤到 inCurrent 范围 → 设为 markedRanks
+    无值 → 继续
+
+  fetch(getUnknownPath(key)):
+    按行拆分 → 逐词匹配 dictionary
+    三种情况：
+      匹配上且 inCurrent 有 → 加入 ranks
+      匹配上但 inCurrent 没有 → outOfScope（console.warn）
+      匹配不上 → notFound（console.warn）
+    markedRanks = new Set(ranks)
+    saveMark()
+  fetch 失败:
+    console.warn
+    markedRanks = new Set(所有 currentList 的 rank)
+    saveMark()
+    showToast("生词列表加载失败，已将所有词标记为生词")
+```
+
+---
+
+## 10. 视图模式
+
+工具栏左侧两个互斥按钮：
+
+```
+[当前词表]  [生词]
+```
+
+| 视图 | 数据源 |
+|---|---|
+| 当前词表 | `currentList`（全部） |
+| 生词 | `currentList.filter(e => markedRanks.has(e.rank))`（按 currentList 顺序） |
+
+**切视图时**：`randomMode = null`、`selectionMode = false`、`currentPage = 1`、`shuffledCache = null`。
+
+---
+
+## 11. 搜索
+
+搜索框在工具栏中部，**300ms 防抖**，实时生效。
+
+| 视图 | 搜索范围 |
+|---|---|
+| 当前词表 | **整个 dictionary**（2 万词） |
+| 生词 | **只搜当前词表内的生词** |
+
+**搜索结果分类（仅当前词表视图）**：
+- 命中词在 `currentList` 内 → 正常显示
+- 命中词不在 `currentList` 内 → 加 `_outOfCurrent: true` 标记，卡片用红色虚线边框
+
+**搜索时**：
+- 清空 `randomMode`、`shuffledCache`
+- `currentPage = 1`
+- 随机按钮禁用（`disabled = true`）
+
+**快捷键**：`/` 聚焦搜索框（输入框/文本域/下拉框内不触发）。`Esc` 在搜索框有内容时清空搜索。
+
+**搜索时不分页**（`getPaginateNow()` 返回 `false`）。
+
+---
+
+## 12. 随机
+
+| 视图 | 可用按钮 | 行为 |
+|---|---|---|
+| 当前词表 | `[全部随机]` `[生词随机]` | 分别 shuffle 全部 / 生词子集 |
+| 生词 | `[随机]` | shuffle 生词子集 |
+
+**关键要求**：
+- 随机只是显示顺序改变，rank 不变
+- **必须用 `shuffledCache` 快照**：随机生成一次后缓存，翻页、重新渲染时不重新 shuffle
+- 清空 `shuffledCache` 的时机：切视图、切随机按钮、搜索输入、导入数据、切词表
+- 再次点击同一个随机按钮 = 退出随机（`randomMode = null`）
+- 搜索时禁用随机按钮
+
+---
+
+## 13. 卡片渲染
+
+每张卡片结构**极简**：
+
+```html
+<div class="card" data-rank="123">
+  <!-- 选择模式或生词视图下才有复选框 -->
+  <input type="checkbox" class="card-check" data-rank="123">
+  <span class="card-word">abandon</span>
+</div>
+```
+
+**不显示**：等级、rank 号、释义、词性、发音、图标按钮。
+
+**点击行为**：
+- 点 `.card-word` → 打开详情弹窗
+- 点 `.card-check` → 切换 Mark（**只更新统计栏，不重渲染卡片列表**）
+
+**卡片状态样式**：
+- 默认：普通边框
+- `.is-marked`：主色边框（已标记）
+- `.out-of-current`：**红色虚线边框** + 轻微透明度降低（搜索时不在当前词表的词）
+
+**勾选框显示规则**：
+- 生词视图 → 全部显示
+- 当前词表视图 + 选择模式 → 全部显示
+- 当前词表视图非选择模式 → 不显示
+- `_outOfCurrent` 词（搜索时不在当前词表的）→ **永远不显示勾选框**
+
+---
+
+## 14. 详情弹窗
+
+点击 `.card-word` 打开。字段顺序：
+
+```
+[若不在当前词表] 顶部灰红提示："此词不在当前词表中"
+Word（大标题）
+中文释义（有则显示，多行保留换行）
+词形变化（有则显示）
+English definition（有则显示，多行保留换行）
+发音（有则显示，斜体）
+标签（有则显示，小字辅助）
+```
+
+- 使用 `esc()` 转义所有值
+- `document.body.style.overflow = 'hidden'`（打开时）
+- 关闭：`×` 按钮 / 点击背景 / `Esc`
+- 不显示原始的 JSON / CSV 字段
+- 不显示 rank、SFI、U Value 等内部字段
+
+---
+
+## 15. 选择模式
+
+- 工具栏 `[选择]` 按钮切换
+- 只在当前词表视图可用（生词视图隐藏按钮）
+- 进入选择时：`randomMode = null`、`currentPage = 1`
+- 勾选/取消 → `setMark(rank, bool)` + `saveMark()` + **只刷新统计栏**
+- 不重新渲染卡片（避免列表跳动）
+
+---
+
+## 16. 导入 / 导出
+
+全部在右上角 ☰ 菜单里，四个操作：
+
+### 16.1 导入词表
+- 弹文件选择器
+- 读取 txt → 一行一词
+- 逐个匹配 dictionary → 匹配不上的 `console.warn`
+- 若全部匹配失败 → `showToast("导入失败")`，不改变状态
+- 成功 → `currentList = 匹配结果` + 覆盖 cache
+- **Mark 剪枝**：删掉 Mark 里不在新 currentList 范围的 rank，`console.log` 记录剪掉数量
+- 重置视图状态（搜索、随机、选择、分页）
+- `showToast("已导入词表 N 个词（M 个未匹配）")`
+
+### 16.2 导出当前词表
+- `currentList` 每个词的 word 一行一个
+- 文件名：`{currentWordlistKey}.txt`
+- Blob 下载
+
+### 16.3 导入生词
+- 弹文件选择器
+- 逐个匹配 dictionary：
+  - 匹配不上 → `notFound`（console.warn）
+  - 匹配上但不在 currentList → `outOfScope`（console.warn）
+  - 匹配上且在 currentList → 加入新 Mark
+- 替换 `markedRanks`
+- `showToast("已导入 N 个生词（M 个已忽略）")`
+
+### 16.4 导出当前词表生词
+- `currentList.filter(e => markedRanks.has(e.rank))` 的 word，一行一个
+- 文件名：`{currentWordlistKey}_mark.txt`
+
+**导入导出都必须先 `await file.text()`**，完成后清空 `fileInput.value` 以允许重复选择同一文件。
+
+---
+
+## 17. 右上角菜单
+
+**整页只有一个 ☰ 按钮**，点击展开下拉菜单。
+
+菜单结构（动态生成）：
+
+```
+词表
+├── ✓ NGSL                    （当前词表项加 ✓ 前缀 + 高亮 class）
+├── NGSL-GR
+├── NGSL - GR
+└── Oxford 3000
+─────────
+导入词表…
+导出当前词表
+导入生词…
+导出当前词表生词
+─────────
+分页：开 / 关
+主题：🌙 / ☀️
+─────────
+词表资源
+├── NGSL 释义
+├── NGSL 1.1
+├── Oxford 3000 CEFR
+├── 雅思核心 4000 词
+├── 高考 3500 词
+└── 100 句 / 3500 高考单词
+```
+
+**行为**：
+- 点击菜单外部关闭
+- 点击菜单项后关闭
+- 点击词表项 → `switchWordlist(key)`（切换词表、重置视图状态、持久化 key）
+- 点击分页 → 切换 `paginationEnabled` + 持久化
+- 点击主题 → 切换 light/dark + 持久化
+- 点击外部链接 → `window.open(url, '_blank')`
+
+---
+
+## 18. 切换词表
+
+```
+switchWordlist(newKey):
+  if newKey === currentWordlistKey: return
+  currentWordlistKey = newKey
+  saveCurrentWordlistKey(newKey)
+  重置：viewMode='current', searchQuery='', searchInput.value='',
+        randomMode=null, selectionMode=false, shuffledCache=null, currentPage=1
+  await loadAndRender()   // 重新加载词表 + Mark
+```
+
+**普通刷新**：从 localStorage 读 `current_wordlist_key`，恢复上次的词表。
+**清空 localStorage 后**：回 `DEFAULT_WORDLIST_KEY`。
+
+---
+
+## 19. 统计栏
+
+固定三项：
+
+```
+总词数 X    当前显示 Y    生词 Z
+```
+
+| 视图 | 总词数 | 当前显示 | 生词 |
+|---|---|---|---|
+| 当前词表 | `currentList.length` | `displayData.length` | 当前词表内 Mark 数量 |
+| 生词 | 当前词表内 Mark 数量 | `displayData.length` | 当前词表内 Mark 数量 |
+
+- 搜索时"当前显示"包含红边框词（即全部搜索结果数）
+- 勾选/取消只重算统计栏，不重渲染卡片
+- 总词数与当前显示都一致时，说明没有筛选生效
+
+---
+
+## 20. 分页
+
+- 默认开启，`PAGE_SIZE = 20`
+- 搜索时**强制不分页**（`getPaginateNow()` 返回 `false`）
+- 关闭分页时一次性渲染全部
+- 切换分页状态 → `currentPage = 1`
+- 上一页 / 下一页 + 当前页码 / 总页数
+
+---
+
+## 21. 样式要求
+
+### 21.1 主题
+- 使用 `<html data-theme="light">` / `data-theme="dark"`
+- 通过 CSS 变量（`--bg`、`--card`、`--text`、`--primary` 等）切换
+- 过渡 `.3s ease`
+
+### 21.2 卡片
+- Grid 布局，`repeat(auto-fill, minmax(180px, 1fr))`
+- 卡片字号：`.card-word { font-size: 1.3rem; font-weight: 600 }`
+- `word-break: break-word` + `overflow-wrap: anywhere`（长单词必须能断行）
+
+### 21.3 移动端
+```css
+@media (max-width: 620px) {
+  .card-grid { grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); }
+  .card-word { font-size: 1.05rem; }
+}
+@media (max-width: 400px) {
+  .card-grid { grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); }
+  .card-word { font-size: .98rem; }
+}
+```
+**目的**：长单词在小屏不"半截掉下来"。
+
+### 21.4 Toast
+- 底部居中，圆角气泡
+- 2.4s 自动消失
+- 不使用 `alert()`
+
+---
+
+## 22. 控制台日志
+
+初始化必须输出：
+
+```
+[Wordlist] Main data loaded: {N} entries from ./dictionary.csv
+[Wordlist] Wordlist "{KEY}" loaded from cache/server: {N}
+[Wordlist] Mark "{KEY}" loaded from storage/initialized from [Unknown].txt: {N}
+[Wordlist] Ready. Main: {N} | Wordlist: {KEY} ({N}) | Mark: {N}
+```
+
+异常必须输出：
+- `console.warn` — 未匹配词、超范围词、缓存解析失败、未知词、非法数据
+- `console.error` — 主数据加载失败、CSV 解析失败、重复 rank
+
+---
+
+## 23. 边界处理
+
+| 情况 | 行为 |
+|---|---|
+| `dictionary.csv` 404 | 显示"数据加载失败"错误页 + 重试按钮 |
+| `dictionary.csv` 解析后无有效词条 | 同上 |
+| `{KEY}.txt` 404 | `console.error` + `showToast` + `currentList = []`（不崩溃，可切其他词表） |
+| `{KEY}[Unknown].txt` 404 | `console.warn` + 全部标为生词 + toast 提示 |
+| `dictionary.csv` 有重复 rank | `console.error` 列出，不中断加载 |
+| 词表里有词不在 dictionary | `console.warn` 列出前 30 个 + 总数，丢弃 |
+| 导入生词有词不在 dictionary | `console.warn` + 丢弃 |
+| 导入生词有词超范围 | `console.warn` + 丢弃 |
+| 导入词表导致 Mark 超范围 | `console.log` 记录剪枝数量 + 剪掉 |
+| localStorage 数据损坏 | try/catch + 回默认值 + `console.warn` |
+| 搜索无结果 | 显示"没有匹配的单词" |
+| 生词视图无生词 | 显示"还没有生词" |
+| 空词表 | 显示空状态提示 |
+
+---
+
+## 24. 安全与转义
+
+- **所有插入 HTML 的用户数据必须转义**：使用 `esc()` 函数处理 `& < > " '`
+- 属性值使用 `escAttr()`（同 `esc`）
+- 不使用 `innerHTML` 拼接未转义字符串
+- 不使用 `alert()` 作为正常交互
+
+---
+
+## 25. 必须提供的辅助函数
+
+```js
+esc(str)          // HTML 转义
+escAttr(str)      // 属性转义
+showToast(msg)    // Toast
+debounce(fn, ms)  // 防抖
+cleanValue(v)     // nullTag → ''，字面 \n → 真实换行，trim
+shuffle(arr)      // Fisher-Yates
+parseCSV(text)    // 标准 CSV 解析
+normalizeHeader(h)      // 列头归一化
+normalizeEntryFromObj(o) // 对象 → 标准 entry
+```
+
+---
+
+## 26. 严格禁止的设计错误
+
+1. ❌ 用 `split(',')` 解析 CSV
+2. ❌ 随机后重新编号（rank 必须永远保持原始值）
+3. ❌ 每次刷新都用 `[Unknown].txt` 覆盖用户 Mark
+4. ❌ 把 Mark 存到 dictionary 数据里
+5. ❌ 修改服务器上的任何文件
+6. ❌ 生词视图用 dictionary 字母序（必须用 `currentList` 顺序）
+7. ❌ 把完整释义展开到主卡片（导致布局跳动）
+8. ❌ 详情弹窗 dump JSON
+9. ❌ 卡片显示等级 Badge、rank 号、图标按钮
+10. ❌ 多个右上角图标（只保留一个 ☰）
+11. ❌ 搜索时仍可随机
+12. ❌ 勾选/取消时重渲染整个卡片列表
+13. ❌ 导入生词时把超范围词存进 Mark
+14. ❌ 词表缓存被清空后仍显示旧的 currentList
+15. ❌ 使用 `alert()` / `confirm()` 作为正常交互
+
+---
+
+## 27. 自检清单（生成代码后必须验证）
+
+- [ ] 打开页面默认显示 `DEFAULT_WORDLIST_KEY` 对应的词表全部内容
+- [ ] 点右上角 ☰ → 切换词表 → 列表内容 / 生词数量 / 排序全部切换
+- [ ] 刷新后当前词表保持
+- [ ] 清 localStorage 后回默认词表
+- [ ] 搜索 "abandon" 在当前词表视图能搜到 dictionary 里所有匹配词，非当前词表的带红色虚线框
+- [ ] 切到生词视图，搜 "a" 只出当前词表内的生词
+- [ ] 随机 → 翻页 → 顺序不变（用 shuffledCache）
+- [ ] 随机 → 再点同一随机按钮 → 退出随机
+- [ ] 勾选/取消一个词 → 卡片不跳动，但统计栏数字变化
+- [ ] 导入 800 行词表，有 4 个找不到 → toast 显示"800 里 796 个"+"4 个未匹配"
+- [ ] 导入生词超范围 → console.warn + toast 显示忽略数量
+- [ ] 详情弹窗按字段顺序显示，中文/英文多行正常换行
+- [ ] 点详情弹窗提示"此词不在当前词表中"仅出现在红边框词上
+- [ ] 移动端（< 620px）长单词不"半截掉下来"
+- [ ] 主题切换生效且持久化
+- [ ] 分页开关生效且持久化
+- [ ] 控制台初始化日志完整
+
+---
+
+**请按本规格生成完整的 `index.html`，不需要追问，不需要省略任何功能。**
